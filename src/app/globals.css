@@ -2,9 +2,64 @@
 
 :root {
   color-scheme: dark;
+  --bg-canvas: #06131f;
+  --bg-surface: #0b1c2c;
+  --bg-subtle: #10253a;
+  --border-hairline: #1d3852;
+  --border-strong: #2d5174;
+  --text-primary: #f1f5f9;
+  --text-muted: #98b0c7;
+  --accent: #f59e0b;
+  --accent-hover: #fbbf24;
+  --accent-ink: #07131e;
+  --accent-soft: rgba(245, 158, 11, 0.14);
+  --quiet-fg: #2dd4bf;
+  --quiet-bg: rgba(20, 184, 166, 0.15);
+  --storm-fg: #fca5a5;
+  --storm-bg: rgba(239, 68, 68, 0.18);
+  --pending-fg: #fcd34d;
+  --pending-bg: rgba(245, 158, 11, 0.16);
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+@theme inline {
+  --font-display: var(--font-display), system-ui, sans-serif;
+  --font-sans: var(--font-sans), system-ui, -apple-system, sans-serif;
+}
+
+html,
 body {
-  background: #020617;
-  color: #f8fafc;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.ui-transition {
+  transition-property: color, background-color, border-color, opacity, transform;
+  transition-duration: 180ms;
+  transition-timing-function: var(--ease-out-expo);
+}
+
+.bar-transition {
+  transition-property: height, opacity, background-color;
+  transition-duration: 220ms;
+  transition-timing-function: var(--ease-out-expo);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
