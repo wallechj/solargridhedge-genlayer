@@ -19,6 +19,7 @@
 
 ## Live Deployment (GenLayer StudioNet · Chain ID 61999)
 
+- **Live Web App (Vercel)**: https://solargridhedge-genlayer.vercel.app/
 - **SpaceWeatherOracle**: `0x5045a7C32Fd5b17c092804C9bc0ca259ADEcD5c4` ([Explorer](https://explorer-studio.genlayer.com/address/0x5045a7C32Fd5b17c092804C9bc0ca259ADEcD5c4))
 - **SolarGridVault**: `0xfb963994D9f4C2DC7a24c82DE2d11c231f24910F` ([Explorer](https://explorer-studio.genlayer.com/address/0xfb963994D9f4C2DC7a24c82DE2d11c231f24910F))
 
