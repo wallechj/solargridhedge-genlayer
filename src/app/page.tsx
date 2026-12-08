@@ -23,8 +23,8 @@ import {
   writeWithSigner,
 } from "@/lib/genlayer";
 
-const ORACLE_ADDRESS = "0x5045a7C32Fd5b17c092804C9bc0ca259ADEcD5c4" as const;
-const VAULT_ADDRESS = "0xfb963994D9f4C2DC7a24c82DE2d11c231f24910F" as const;
+const ORACLE_ADDRESS = "0x5492eDAcEBD69E616f7A0c2993dbf04020929A11" as const;
+const VAULT_ADDRESS = "0xd698672327c7c21afF246e535B1a0D62a342902B" as const;
 const EXPLORER = "https://explorer-studio.genlayer.com";
 
 interface PoolMetrics {

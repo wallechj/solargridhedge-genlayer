@@ -1,6 +1,7 @@
 # { "Depends": "py-genlayer:1jb45aa8ynh2a9c9xn3b7qqh8sm5q93hwfp7jqmwsfhh8jpz09h6" }
 
 from genlayer import *
+from datetime import datetime, timezone
 import hashlib
 import json
 import typing
@@ -21,6 +22,20 @@ def canonical_json(data: typing.Any) -> str:
 
 def sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def parse_chain_datetime_epoch(raw_dt: str) -> int:
+    s = str(raw_dt or "").strip()
+    if not s:
+        raise ValueError("Missing trusted chain timestamp in gl.message_raw['datetime']")
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return int(dt.timestamp())
 
 
 def compute_dynamic_premium_bps(kp_strike_e2: int, reserved_wei: int, total_capital_wei: int) -> int:
@@ -54,7 +69,9 @@ class SolarGridVault(gl.Contract):
       receive proportional LP shares; LPs burn shares via redeem_shares() against free (unreserved)
       liquidity so active cover solvency is always 100% collateralized.
     - Satellite/GNSS/grid operators buy parametric geomagnetic storm covers (buy_cover) priced by
-      a dynamic utilization curve (quote_premium_wei).
+      a dynamic utilization curve (quote_premium_wei), strictly BEFORE the observation window begins
+      using trusted chain time (gl.message_raw['datetime'] < start_epoch) so past and ongoing
+      windows cannot be retroactively insured.
     - settle_cover() reads SpaceWeatherOracle synchronously:
         * STORM_TRIGGERED -> pays 100% cover_wei to hedger via pull-payment; premium accrues to LP
           capital while cover_wei is deducted from LP capital (net LP capital += premium - cover).
@@ -167,12 +184,25 @@ class SolarGridVault(gl.Contract):
 
     @gl.public.write.payable
     def buy_cover(self, window_id: str, cover_wei: int) -> str:
-        """Hedger buys parametric geomagnetic storm cover backed 100% by free LP reserve liquidity."""
+        """
+        Hedger buys parametric geomagnetic storm cover backed 100% by free LP reserve liquidity.
+        Strictly requires trusted chain time to be strictly before the window's start_utc so past
+        and ongoing observation windows cannot be purchased retroactively.
+        """
         if cover_wei <= 0:
             raise ValueError("cover_wei must be strictly positive")
         win = self._read_window(window_id)
         if win.get("status") != "PENDING":
             raise ValueError(f"Window {window_id} is already sealed ({win.get('status')})")
+
+        chain_dt = str(gl.message_raw["datetime"])
+        now_epoch = parse_chain_datetime_epoch(chain_dt)
+        start_epoch = int(win["start_epoch"])
+        if now_epoch >= start_epoch:
+            raise ValueError(
+                f"Cannot buy cover for window {window_id} once observation window has begun "
+                f"(chain_epoch={now_epoch}, start_epoch={start_epoch}, start_utc={win.get('start_utc')})"
+            )
 
         cap = int(self.total_lp_capital_wei)
         reserved = int(self.total_reserved_cover_wei)
@@ -197,6 +227,7 @@ class SolarGridVault(gl.Contract):
             "hedger": str(gl.message.sender_address),
             "cover_wei": int(cover_wei),
             "premium_wei": sent_prem,
+            "purchased_at_utc": chain_dt,
             "status": "ACTIVE",
             "hedger_payout_wei": 0,
             "oracle_status": "",

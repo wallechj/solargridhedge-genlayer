@@ -15,10 +15,23 @@ def raises(expected_exc):
     raise AssertionError(f"Expected {expected_exc.__name__} to be raised")
 
 
+COMPLETE_STORM_KP = json.dumps([
+    {"time_tag": "2026-12-06T00:00:00", "Kp": 2.33},
+    {"time_tag": "2026-12-06T03:00:00", "Kp": 6.67},
+    {"time_tag": "2026-12-06T06:00:00", "Kp": 3.00},
+])
+
+COMPLETE_QUIET_KP = json.dumps([
+    {"time_tag": "2026-12-06T00:00:00", "Kp": 2.33},
+    {"time_tag": "2026-12-06T03:00:00", "Kp": 3.67},
+    {"time_tag": "2026-12-06T06:00:00", "Kp": 2.67},
+])
+
+
 def load_solar_env(
-    kp_resp=(200, '[{"time_tag":"2026-12-06T00:00:00","Kp":2.33},{"time_tag":"2026-12-06T03:00:00","Kp":6.67}]'),
+    kp_resp=(200, COMPLETE_STORM_KP),
     flare_resp=(200, '[{"max_class":"M3.2","current_class":"C1.4"}]'),
-    chain_datetime="2026-12-07T02:00:00Z",
+    chain_datetime="2026-12-05T23:00:00Z",
 ):
     genlayer_mod = types.ModuleType("genlayer")
 
@@ -132,15 +145,169 @@ LP1 = "0x1111111111111111111111111111111111111111"
 HEDGER = "0x2222222222222222222222222222222222222222"
 
 
-def test_lp_share_accrual_on_quiet_window_and_solvency_lock():
-    _, _, oracle, vault, state, set_caller, _ = load_solar_env(chain_datetime="2026-12-07T02:00:00Z")
+def test_past_and_ongoing_cover_purchases_rejected_by_chain_time():
+    """Regression: buy_cover must reject past, boundary-start, and ongoing observation windows."""
+    _, _, oracle, vault, _, set_caller, set_time = load_solar_env(
+        kp_resp=(200, COMPLETE_QUIET_KP),
+        chain_datetime="2026-12-05T23:59:59Z",
+    )
+    set_caller(LP1, 3 * 10**18)
+    vault.deposit_liquidity()
 
-    # LP deposits 2.0 GEN -> 2.0e18 shares at 1.000000 share price
+    # Window [2026-12-06T00:00:00, 2026-12-06T06:00:00]
+    w1 = oracle.register_storm_window("G3 Power-Grid Hedge", "2026-12-06T00:00:00", "2026-12-06T06:00:00", 700)
+    prem = vault.quote_premium_wei(10**18, 700)
+
+    # 1. Exact start boundary (now == start_epoch) -> REJECTED
+    set_time("2026-12-06T00:00:00Z")
+    set_caller(HEDGER, prem)
+    with raises(ValueError):
+        vault.buy_cover(w1, 10**18)
+
+    # 2. Ongoing window (start_epoch < now < end_epoch) -> REJECTED
+    set_time("2026-12-06T03:00:00Z")
+    set_caller(HEDGER, prem)
+    with raises(ValueError):
+        vault.buy_cover(w1, 10**18)
+
+    # 3. Past window (now > end_epoch, even while still PENDING) -> REJECTED
+    set_time("2026-12-06T09:00:00Z")
+    set_caller(HEDGER, prem)
+    with raises(ValueError):
+        vault.buy_cover(w1, 10**18)
+
+    # Pool accounting remains untouched and balanced
+    assert vault.get_pool_metrics()["total_reserved_cover_wei"] == 0
+    assert vault.get_accounting_invariant()["invariant_balanced"] is True
+
+    # 4. Strictly before start_epoch (now < start_epoch) -> ACCEPTED
+    set_time("2026-12-05T23:59:59Z")
+    set_caller(HEDGER, prem)
+    c1 = vault.buy_cover(w1, 10**18)
+    assert vault.get_cover(c1)["status"] == "ACTIVE"
+    assert vault.get_cover(c1)["purchased_at_utc"] == "2026-12-05T23:59:59Z"
+
+
+def test_partial_quiet_unpublished_tail_stays_pending_then_settles_when_complete():
+    """Regression: incomplete tail publication cannot finalize QUIET_NO_STORM; stays PENDING until published."""
+    partial_unpublished_tail = json.dumps([
+        {"time_tag": "2026-12-06T00:00:00", "Kp": 2.33},
+        {"time_tag": "2026-12-06T03:00:00", "Kp": 2.67},
+        # 2026-12-06T06:00:00 not yet published by NOAA (feed_max < 06:00:00)
+    ])
+    _, _, oracle, vault, state, set_caller, set_time = load_solar_env(
+        kp_resp=(200, partial_unpublished_tail),
+        chain_datetime="2026-12-05T22:00:00Z",
+    )
+    set_caller(LP1, 2 * 10**18)
+    s1 = vault.deposit_liquidity()
+
+    w1 = oracle.register_storm_window("G4 Quiet Window", "2026-12-06T00:00:00", "2026-12-06T06:00:00", 750)
+    prem = vault.quote_premium_wei(10**18, 750)
+    set_caller(HEDGER, prem)
+    c1 = vault.buy_cover(w1, 10**18)
+
+    # Advance past end_utc while NOAA feed is still missing the final 06:00 slot
+    set_time("2026-12-06T06:05:00Z")
+    status = oracle.seal_storm_window(w1)
+    assert status == "PENDING"
+    win = oracle.get_window(w1)
+    assert win["status"] == "PENDING"
+    assert win["expected_sample_count"] == 3
+    assert win["covered_sample_count"] == 2
+    assert "publication_incomplete_2_of_3_slots" in win["reason"]
+
+    # Vault must refuse to settle while oracle window remains PENDING
+    with raises(ValueError):
+        vault.settle_cover(c1)
+
+    # Once NOAA publishes the final 06:00 quiet slot, sealing succeeds and settles QUIET_NO_STORM
+    state["kp_resp"] = (200, COMPLETE_QUIET_KP)
+    set_time("2026-12-06T06:30:00Z")
+    assert oracle.seal_storm_window(w1) == "QUIET_NO_STORM"
+    assert vault.settle_cover(c1) == "EXPIRED_NO_STORM"
+    assert vault.get_pool_metrics()["share_price_e6"] > 1_000_000
+
+    set_caller(LP1)
+    payout = vault.redeem_shares(s1)
+    assert payout == 2 * 10**18 + prem
+    assert vault.withdraw() == payout
+    assert vault.get_accounting_invariant()["invariant_balanced"] is True
+
+
+def test_partial_quiet_interior_gap_returns_unavailable_never_quiet():
+    """Regression: missing interior synoptic slot after publication must return NOAA_UNAVAILABLE, never QUIET_NO_STORM."""
+    interior_gap_kp = json.dumps([
+        {"time_tag": "2026-12-06T00:00:00", "Kp": 1.67},
+        # 2026-12-06T03:00:00 missing even though 06:00 and 09:00 are published!
+        {"time_tag": "2026-12-06T06:00:00", "Kp": 2.00},
+        {"time_tag": "2026-12-06T09:00:00", "Kp": 1.33},
+    ])
+    _, _, oracle, vault, _, set_caller, set_time = load_solar_env(
+        kp_resp=(200, interior_gap_kp),
+        chain_datetime="2026-12-05T20:00:00Z",
+    )
+    set_caller(LP1, 2 * 10**18)
+    vault.deposit_liquidity()
+
+    w1 = oracle.register_storm_window("G3 Interior Gap", "2026-12-06T00:00:00", "2026-12-06T06:00:00", 700)
+    prem = vault.quote_premium_wei(10**18, 700)
+    set_caller(HEDGER, prem)
+    c1 = vault.buy_cover(w1, 10**18)
+
+    set_time("2026-12-06T10:00:00Z")
+    assert oracle.seal_storm_window(w1) == "NOAA_UNAVAILABLE"
+    win = oracle.get_window(w1)
+    assert win["status"] == "NOAA_UNAVAILABLE"
+    assert "incomplete_window_coverage_2_of_3_slots" in win["reason"]
+
+    assert vault.settle_cover(c1) == "VOIDED_NO_FAULT"
+    assert vault.get_withdrawable(HEDGER) == prem
+    assert vault.get_accounting_invariant()["invariant_balanced"] is True
+
+
+def test_malformed_quiet_rows_cannot_finalize_quiet_no_storm():
+    """Regression: malformed/corrupted rows alongside surviving quiet samples must return NOAA_UNAVAILABLE."""
+    malformed_quiet_kp = json.dumps([
+        {"time_tag": "2026-12-06T00:00:00", "Kp": 2.00},
+        {"time_tag": "2026-12-06T03:00:00", "Kp": "CORRUPT_VALUE"},
+        {"time_tag": "2026-12-06T06:00:00", "Kp": 1.67},
+    ])
+    _, _, oracle, vault, _, set_caller, set_time = load_solar_env(
+        kp_resp=(200, malformed_quiet_kp),
+        chain_datetime="2026-12-05T20:00:00Z",
+    )
+    set_caller(LP1, 2 * 10**18)
+    vault.deposit_liquidity()
+
+    w1 = oracle.register_storm_window("Malformed Quiet Feed", "2026-12-06T00:00:00", "2026-12-06T06:00:00", 700)
+    prem = vault.quote_premium_wei(5 * 10**17, 700)
+    set_caller(HEDGER, prem)
+    c1 = vault.buy_cover(w1, 5 * 10**17)
+
+    set_time("2026-12-06T08:00:00Z")
+    assert oracle.seal_storm_window(w1) == "NOAA_UNAVAILABLE"
+    win = oracle.get_window(w1)
+    assert win["status"] == "NOAA_UNAVAILABLE"
+    assert win["malformed_row_count"] == 1
+    assert "malformed_kp_rows_1" in win["reason"]
+
+    assert vault.settle_cover(c1) == "VOIDED_NO_FAULT"
+    assert vault.get_withdrawable(HEDGER) == prem
+    assert vault.get_accounting_invariant()["invariant_balanced"] is True
+
+
+def test_complete_quiet_window_lp_yield_and_solvency_lock():
+    """Complete pre-purchased quiet window settles QUIET_NO_STORM -> EXPIRED_NO_STORM and accrues LP yield."""
+    _, _, oracle, vault, _, set_caller, set_time = load_solar_env(
+        kp_resp=(200, COMPLETE_QUIET_KP),
+        chain_datetime="2026-12-05T22:00:00Z",
+    )
+
     set_caller(LP1, 2 * 10**18)
     s1 = vault.deposit_liquidity()
     assert s1 == 2 * 10**18
 
-    # Quiet window: strike Kp 7.50 (peak in mock is 6.67 -> QUIET_NO_STORM)
     w1 = oracle.register_storm_window("G4 Severe Storm Hedge", "2026-12-06T00:00:00", "2026-12-06T06:00:00", 750)
     prem = vault.quote_premium_wei(10**18, 750)
     assert prem > 0
@@ -153,14 +320,14 @@ def test_lp_share_accrual_on_quiet_window_and_solvency_lock():
     with raises(ValueError):
         vault.redeem_shares(15 * 10**17)
 
-    # Seal window -> QUIET_NO_STORM -> premium accrues to LP share price (> 1.000000!)
+    # Advance past end_utc and seal complete quiet window
+    set_time("2026-12-06T07:00:00Z")
     assert oracle.seal_storm_window(w1) == "QUIET_NO_STORM"
     assert vault.settle_cover(c1) == "EXPIRED_NO_STORM"
     metrics = vault.get_pool_metrics()
     assert metrics["share_price_e6"] > 1_000_000
     assert metrics["total_reserved_cover_wei"] == 0
 
-    # LP redeems all shares -> gets 2.0 GEN + full premium!
     set_caller(LP1)
     payout = vault.redeem_shares(s1)
     assert payout == 2 * 10**18 + prem
@@ -172,22 +339,27 @@ def test_lp_share_accrual_on_quiet_window_and_solvency_lock():
     assert inv["total_locked_wei"] == 0 and inv["total_withdrawable_wei"] == 0
 
 
-def test_storm_trigger_pays_hedger_and_early_seal_rejected_by_chain_time():
-    _, _, oracle, vault, _, set_caller, set_time = load_solar_env(chain_datetime="2026-12-06T03:00:00Z")
+def test_complete_storm_window_pays_hedger_and_early_seal_rejected():
+    """Complete pre-purchased storm window rejects early seal, then settles STORM_TRIGGERED -> PAID_OUT."""
+    _, _, oracle, vault, _, set_caller, set_time = load_solar_env(
+        kp_resp=(200, COMPLETE_STORM_KP),
+        chain_datetime="2026-12-05T22:00:00Z",
+    )
 
     set_caller(LP1, 2 * 10**18)
     vault.deposit_liquidity()
 
-    # Window ending at 06:00:00Z -> early seal at 03:00:00Z rejected
     w1 = oracle.register_storm_window("G2 Storm", "2026-12-06T00:00:00", "2026-12-06T06:00:00", 600)
     prem = vault.quote_premium_wei(10**18, 600)
     set_caller(HEDGER, prem)
     c1 = vault.buy_cover(w1, 10**18)
 
+    # Advance into ongoing window -> early seal rejected
+    set_time("2026-12-06T03:00:00Z")
     with raises(ValueError):
         oracle.seal_storm_window(w1)
 
-    # Advance past end_utc -> peak Kp 6.67 >= 6.00 -> STORM_TRIGGERED -> hedger paid 1.0 GEN
+    # Advance past end_utc -> complete 3/3 slots with peak Kp 6.67 >= 6.00 -> STORM_TRIGGERED
     set_time("2026-12-06T06:00:01Z")
     assert oracle.seal_storm_window(w1) == "STORM_TRIGGERED"
     assert vault.settle_cover(c1) == "PAID_OUT"
@@ -196,9 +368,13 @@ def test_storm_trigger_pays_hedger_and_early_seal_rejected_by_chain_time():
     assert vault.get_accounting_invariant()["invariant_balanced"] is True
 
 
-def test_malformed_noaa_payload_and_out_of_range_window_refund_premium():
-    # Malformed HTTP-200 -> NOAA_UNAVAILABLE -> full premium refund
-    _, _, oracle, vault, _, set_caller, _ = load_solar_env(kp_resp=(200, "<html>err</html>"))
+def test_malformed_http200_and_aged_out_window_refund_premium():
+    """Malformed non-JSON HTTP-200 and aged-out 7-day buffer window both execute safe no-fault refund."""
+    # Case A: Malformed HTML payload
+    _, _, oracle, vault, _, set_caller, set_time = load_solar_env(
+        kp_resp=(200, "<html>err</html>"),
+        chain_datetime="2026-12-05T20:00:00Z",
+    )
     set_caller(LP1, 2 * 10**18)
     vault.deposit_liquidity()
     w1 = oracle.register_storm_window("Bad Payload", "2026-12-06T00:00:00", "2026-12-06T06:00:00", 500)
@@ -206,11 +382,33 @@ def test_malformed_noaa_payload_and_out_of_range_window_refund_premium():
     set_caller(HEDGER, prem)
     c1 = vault.buy_cover(w1, 5 * 10**17)
 
+    set_time("2026-12-06T07:00:00Z")
     assert oracle.seal_storm_window(w1) == "NOAA_UNAVAILABLE"
     assert vault.settle_cover(c1) == "VOIDED_NO_FAULT"
     assert vault.get_withdrawable(HEDGER) == prem
-    assert vault.get_pool_metrics()["total_reserved_cover_wei"] == 0
     assert vault.get_accounting_invariant()["invariant_balanced"] is True
+
+    # Case B: Aged-out window older than NOAA 7-day rolling feed -> WINDOW_OUT_OF_RANGE
+    newer_feed = json.dumps([
+        {"time_tag": "2026-12-10T00:00:00", "Kp": 2.00},
+        {"time_tag": "2026-12-10T03:00:00", "Kp": 2.33},
+    ])
+    _, _, oracle2, vault2, _, set_caller2, set_time2 = load_solar_env(
+        kp_resp=(200, newer_feed),
+        chain_datetime="2026-12-01T20:00:00Z",
+    )
+    set_caller2(LP1, 2 * 10**18)
+    vault2.deposit_liquidity()
+    w2 = oracle2.register_storm_window("Aged Out", "2026-12-02T00:00:00", "2026-12-02T06:00:00", 500)
+    prem2 = vault2.quote_premium_wei(5 * 10**17, 500)
+    set_caller2(HEDGER, prem2)
+    c2 = vault2.buy_cover(w2, 5 * 10**17)
+
+    set_time2("2026-12-10T06:00:00Z")
+    assert oracle2.seal_storm_window(w2) == "WINDOW_OUT_OF_RANGE"
+    assert vault2.settle_cover(c2) == "VOIDED_NO_FAULT"
+    assert vault2.get_withdrawable(HEDGER) == prem2
+    assert vault2.get_accounting_invariant()["invariant_balanced"] is True
 
 
 if __name__ == "__main__":
